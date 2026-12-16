@@ -92,7 +92,10 @@ module spatz_vfu
   logic       spatz_req_ready;
 
 `ifdef VENTAGLIO
-  assign      vfu_vtl_req_ready_o = spatz_req_ready;
+  // Only the completion of a Ventaglio op may pop Ventaglio's operation queue
+  // (and its index). The VFU also runs non-Ventaglio ops (e.g., a scalar MUL
+  // offloaded by Snitch), whose completion must not be forwarded.
+  assign      vfu_vtl_req_ready_o = spatz_req_ready && spatz_req.op_vtl.use_vtl;
 `endif
 
   spill_register #(
