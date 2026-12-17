@@ -399,6 +399,12 @@ module spatz_controller
     logic [2:0] eew, sew;
 
     logic [NRVREG-1:0]                 span_vs2, span_vs1, span_vd;
+
+    // Destination vreg used for hazard tracking. For a load/store of a vreg mapped to
+    // Ventaglio, `spatz_req.vd` carries the bank address (vd << ratio, truncated to 5 bits),
+    // so the architectural vreg `op_vtl.old_vd` is tracked instead.
+    vreg_t                             sb_vd;
+    logic                              sb_vtl_lsu;
     logic [NrParallelInstructions-1:0] raw_vs2, raw_vs1, raw_vd, war_vd;
     logic [NrParallelInstructions-1:0] nochain_vs2, nochain_vs1, nochain_vd;
 
@@ -427,6 +433,16 @@ module spatz_controller
     nf_fields = {3'd0, spatz_req.nf} + 4'd1;
     eew = spatz_req.vtype.vsew;
     sew = vtype_q.vsew;
+
+    sb_vd      = spatz_req.vd;
+    sb_vtl_lsu = 1'b0;
+`ifdef VENTAGLIO
+    // Same condition as the vd remap in `ex_issue`
+    if (spatz_req.ex_unit == LSU && vtl_en_q && VTLVreg_q[spatz_req.op_vtl.old_vd]) begin
+      sb_vd      = spatz_req.op_vtl.old_vd;
+      sb_vtl_lsu = 1'b1;
+    end
+`endif
 
     // Default for VFU, SLD, and non-scaling operations.
     emul_val = lmul_val;
@@ -702,7 +718,7 @@ module spatz_controller
       for (int unsigned v = 0; v < NRVREG; v++) begin
         automatic logic [4:0] off_vs1 = 5'(v) - spatz_req.vs1;  // wraps like vs + r in 5 bits
         automatic logic [4:0] off_vs2 = 5'(v) - spatz_req.vs2;
-        automatic logic [4:0] off_vd  = 5'(v) - spatz_req.vd;
+        automatic logic [4:0] off_vd  = 5'(v) - sb_vd;
         span_vs1[v] = (off_vs1 < vs1_span);
         span_vs2[v] = (off_vs2 < vs2_span);
         span_vd[v]  = (off_vd  < vd_span);
@@ -720,8 +736,8 @@ module spatz_controller
                          && (vd_base_q[i] != spatz_req.vs1);
         nochain_vs2[i] = write_table_d[spatz_req.vs2].valid && (write_table_d[spatz_req.vs2].id == i)
                          && (vd_base_q[i] != spatz_req.vs2);
-        nochain_vd[i]  = write_table_d[spatz_req.vd].valid  && (write_table_d[spatz_req.vd].id  == i)
-                         && (vd_base_q[i] != spatz_req.vd);
+        nochain_vd[i]  = write_table_d[sb_vd].valid  && (write_table_d[sb_vd].id  == i)
+                         && (vd_base_q[i] != sb_vd);
       end
 
       // RAW hazard
@@ -760,7 +776,7 @@ module spatz_controller
 
       // WAW and WAR hazards
       if (spatz_req.use_vd) begin
-        vd_base_d[spatz_req.id] = spatz_req.vd;
+        vd_base_d[spatz_req.id] = sb_vd;
         scoreboard_d[spatz_req.id].deps |= raw_vd | war_vd;
         for (int unsigned v = 0; v < NRVREG; v++)
           if (span_vd[v]) write_table_d[v] = {spatz_req.id, 1'b1};
@@ -768,6 +784,18 @@ module spatz_controller
           scoreboard_d[spatz_req.id].deps = '0; // VLX ignores WAW/WAR on its destination (Ventaglio handles it)
         end
       end
+
+`ifdef VENTAGLIO
+      // No chaining between Ventaglio's bank and a load/store of a mapped vreg: the VFU
+      // writes the bank in compact order (scatter), the VLSU accesses it in dense order.
+      if (sb_vtl_lsu) begin
+        scoreboard_d[spatz_req.id].nochain_deps |= scoreboard_d[spatz_req.id].deps;
+      end else if (spatz_req.op_vtl.use_vtl) begin
+        for (int unsigned i = 0; i < NrParallelInstructions; i++)
+          if (vtl_table_q[i].write[SB_VLSU_VD_WD-NrReadPorts])
+            scoreboard_d[spatz_req.id].nochain_deps[i] = scoreboard_d[spatz_req.id].deps[i];
+      end
+`endif
 
       seg_writer_d[spatz_req.id] = spatz_req.ex_unit == LSU && spatz_req.op_mem.is_load && (nf_fields > 1);
 
@@ -827,6 +855,10 @@ module spatz_controller
   // units finish first before scheduling a new operation (to avoid running into
   // issues with the socreboard).
   logic stall, vfu_stall, vlsu_stall, vsldu_stall, vtl_stall, csr_stall;
+
+`ifdef VENTAGLIO
+  logic vtl_order_stall;
+`endif
   assign stall       = (vfu_stall | vlsu_stall | vsldu_stall | vtl_stall | csr_stall)
                        & req_buffer_valid;
   assign vfu_stall   = ~vfu_req_ready_i & (spatz_req.ex_unit == VFU);
@@ -841,7 +873,10 @@ module spatz_controller
   // VTL stalls for ANY use_vtl op (vventclr = SLD-routed, vfx = VFU-routed)
   // so vfxmacc/vfxmul wait for vventclr (and other in-flight VTL ops) to
   // drain ventaglio's spill register before admitting.
-  assign vtl_stall   = ~vtl_req_ready_i & spatz_req.op_vtl.use_vtl;
+  // Bank ordering (vventclr has no register operands, so the scoreboard cannot order it):
+  // a vventclr waits until every in-flight op that uses the bank has retired, and ops that
+  // use the bank wait until an in-flight vventclr has retired.
+  assign vtl_stall   = (~vtl_req_ready_i & spatz_req.op_vtl.use_vtl) | vtl_order_stall;
 `else
   assign vsldu_stall = ~vsldu_req_ready_i & (spatz_req.ex_unit == SLD);
   assign vtl_stall   = 1'b0;
@@ -852,6 +887,36 @@ module spatz_controller
   spatz_id_t                              next_insn_id;
   logic                                   running_insn_full;
   `FF(running_insn_q, running_insn_d, '0)
+
+`ifdef VENTAGLIO
+  // A vventclr has been issued and not yet retired
+  logic vtl_clear_pending_d, vtl_clear_pending_q;
+  `FF(vtl_clear_pending_q, vtl_clear_pending_d, 1'b0)
+
+  always_comb begin : proc_vtl_clear_pending
+    vtl_clear_pending_d = vtl_clear_pending_q;
+    // Only vventclr retires through the VTL response port
+    if (vtl_rsp_valid_i)
+      vtl_clear_pending_d = 1'b0;
+    if (spatz_req_valid && spatz_req.op_vtl.clear_buffer)
+      vtl_clear_pending_d = 1'b1;
+  end
+
+  // In-flight instructions that access the bank (vfx ops, loads/stores of mapped vregs)
+  logic [NrParallelInstructions-1:0] vtl_bank_busy;
+  for (genvar insn = 0; insn < NrParallelInstructions; insn++) begin : gen_vtl_bank_busy
+    assign vtl_bank_busy[insn] = running_insn_q[insn] &&
+                                 (vtl_table_q[insn].use_vtl || |vtl_table_q[insn].read || |vtl_table_q[insn].write);
+  end
+
+  // The instruction waiting for issue accesses the bank
+  logic vtl_bank_req;
+  assign vtl_bank_req = buffer_spatz_req.op_vtl.use_vtl ||
+                        (buffer_spatz_req.ex_unit == LSU && vtl_en_q && VTLVreg_q[buffer_spatz_req.op_vtl.old_vd]);
+
+  assign vtl_order_stall = buffer_spatz_req.op_vtl.clear_buffer ? (|vtl_bank_busy || vtl_clear_pending_q)
+                                                                  : (vtl_bank_req && vtl_clear_pending_q);
+`endif
   logic                                   insn_shortcut_en;
   spatz_id_t                              insn_shortcut_id;
 
